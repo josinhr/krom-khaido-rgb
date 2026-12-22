@@ -1,0 +1,1545 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 José Hernández Rizo
+#
+# The packet format matches OpenRGB's EVisionKeyboardController
+# (Adam Honse and contributors, GPL-2.0-or-later).
+"""krom-rgb: control the RGB lighting and indicator LEDs of the Krom Khaido
+keyboard (NXKROMKHAIDO, SONiX/EVision USB HID 0c45:6523) from Linux.
+
+Python 3.11+ standard library only.
+- RGB channel: /dev/hidraw* with VID:PID 0c45:6523 and Usage Page 0xFF1C (Report ID 0x04).
+- Indicator LEDs (Num/Caps/Scroll): /sys/class/leds/input*::* through brightnessctl.
+- Defaults can be changed in ~/.config/krom-rgb/config.toml (see config.example.toml).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import errno
+import fcntl
+import json
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+TARGET_VID = 0x0C45
+TARGET_PID = 0x6523
+VENDOR_USAGE_PAGE = b"\x06\x1c\xff"
+
+PACKET_SIZE = 64
+REPORT_ID = 0x04
+CMD_BEGIN = 0x01
+CMD_END = 0x02
+CMD_READ_CONFIG = 0x05
+CMD_SET_PARAMETER = 0x06
+CMD_READ_CUSTOM_COLORS = 0x10
+CMD_WRITE_CUSTOM_COLORS = 0x11
+
+CUSTOM_ZONE_COUNT = 6
+CUSTOM_ZONE_SLOTS = 2  # 6 zones x 2 slots = 12 active slots (0..11, 36 bytes)
+DEFAULT_UNKNOWN_BRIGHTNESS = 3
+DEFAULT_VOXTYPE_MAX_DURATION = 60  # Voxtype's own default
+WHITE = (255, 255, 255)
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONFIG_PATH = Path(os.environ.get("KROM_RGB_CONFIG") or CONFIG_HOME / "krom-rgb" / "config.toml")
+
+BRIGHTNESS = range(1, 5)
+SPEED = range(1, 7)
+THEME_EFFECTS = ("static", "breathing", "ripple")
+SOLID_EFFECTS = ("static", "breathing")
+
+# section -> key -> (default, rule). A rule is a range, a tuple of choices, or a type.
+CONFIG_SCHEMA: dict[str, dict[str, tuple[Any, Any]]] = {
+    "theme": {
+        "file": ("", str),
+        "main": ("accent", str),
+        "numpad": ("none", str),
+        "effect": ("static", THEME_EFFECTS),
+        "light_brightness": (4, BRIGHTNESS),
+        "dark_brightness": (2, BRIGHTNESS),
+    },
+    "notify": {
+        "done": ("green", str),
+        "waiting": ("amber", str),
+        "blinks": (3, range(1, 21)),
+        "on_time": (0.18, float),
+        "off_time": (0.14, float),
+        "brightness": (3, BRIGHTNESS),
+    },
+    "voxtype": {
+        "recording_color": ("red", str),
+        "recording_effect": ("breathing", THEME_EFFECTS),
+        "recording_speed": (4, SPEED),
+        "warning_color": ("orange", str),
+        "warning_effect": ("breathing", SOLID_EFFECTS),
+        "warning_speed": (6, SPEED),
+        "warning_seconds": (30, range(0, 3601)),
+        "transcribing_color": ("yellow", str),
+        "transcribing_effect": ("static", SOLID_EFFECTS),
+        "light_brightness": (4, BRIGHTNESS),
+        "dark_brightness": (3, BRIGHTNESS),
+    },
+}
+
+VOXTYPE_CONFIG_PATH = CONFIG_HOME / "voxtype" / "config.toml"
+
+# Linux inotify constants (sys/inotify.h), used to watch voxtype/state without polling.
+IN_NONBLOCK = 0o4000
+IN_CLOEXEC = 0o2000000
+IN_MODIFY = 0x00000002
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_IGNORED = 0x00008000
+_INOTIFY_EVENT_HDR = struct.Struct("iIII")
+_INOTIFY_DIR_MASK = (
+    IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+)
+
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "krom-rgb"
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "krom-rgb.lock"
+
+THEME_COLORS_PATHS = (
+    Path.home() / ".local/state/omarchy/current/theme/colors.toml",
+    Path.home() / ".config/omarchy/current/theme/colors.toml",
+)
+
+# English names, plus Spanish aliases.
+NAMED_COLORS: dict[str, tuple[int, int, int]] = {
+    "red": (255, 25, 25),
+    "rojo": (255, 25, 25),
+    "green": (30, 235, 80),
+    "verde": (30, 235, 80),
+    "blue": (25, 110, 255),
+    "azul": (25, 110, 255),
+    "amber": (255, 165, 0),
+    "ambar": (255, 165, 0),
+    "yellow": (255, 210, 20),
+    "amarillo": (255, 210, 20),
+    "orange": (255, 95, 10),
+    "naranja": (255, 95, 10),
+    "cyan": (20, 220, 220),
+    "cian": (20, 220, 220),
+    "teal": (60, 200, 180),
+    "turquesa": (60, 200, 180),
+    "purple": (175, 45, 255),
+    "morado": (175, 45, 255),
+    "magenta": (255, 30, 180),
+    "pink": (255, 70, 160),
+    "rosa": (255, 70, 160),
+    "white": (255, 255, 255),
+    "blanco": (255, 255, 255),
+    "warm": (255, 185, 110),
+    "calido": (255, 185, 110),
+    "off": (0, 0, 0),
+    "apagado": (0, 0, 0),
+}
+
+# The 8 native modes of the Krom Khaido (0c45:6523).
+# Verified on real hardware: 0x01 (rainbow), 0x04 (static), 0x05 (breathing), 0x06 (ripple), 0x08 (custom, 6 zones).
+# mode_name: (fw_code, random_policy["never"|"optional"|"always"], dir_axis[None|"lr"], description)
+EFFECTS: dict[str, tuple[int, str, str | None, str]] = {
+    "rainbow": (0x01, "always", "lr", "Rainbow wave"),
+    "wave": (0x02, "optional", "lr", "RGB wave"),
+    "cycle": (0x03, "always", None, "Static color cycle"),
+    "static": (0x04, "optional", None, "Solid color"),
+    "breathing": (0x05, "optional", None, "Breathing"),
+    "ripple": (0x06, "optional", None, "Ripple on key press"),
+    "overlay": (0x07, "optional", None, "Overlay"),
+    "custom": (0x08, "never", None, "Custom (6 zones)"),
+}
+
+DIRECTION_CODES = {
+    "lr": {"right": 0, "left": 1},
+}
+
+INDICATOR_LEDS = ("scrolllock", "capslock", "numlock")
+
+
+class KromError(Exception):
+    pass
+
+
+class DeviceNotFoundError(KromError):
+    pass
+
+
+class DevicePermissionError(KromError):
+    pass
+
+
+class ConfigError(KromError):
+    pass
+
+
+def default_config() -> dict[str, dict[str, Any]]:
+    return {
+        section: {key: default for key, (default, _rule) in keys.items()}
+        for section, keys in CONFIG_SCHEMA.items()
+    }
+
+
+def check_config_value(name: str, value: Any, rule: Any) -> Any:
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(rule, range):
+        if is_number and isinstance(value, int) and value in rule:
+            return value
+        raise ConfigError(f"{name} must be a whole number from {rule[0]} to {rule[-1]}.")
+    if isinstance(rule, tuple):
+        if value in rule:
+            return value
+        raise ConfigError(f"{name} must be one of: {', '.join(rule)}.")
+    if rule is float:
+        if is_number and 0 <= value <= 10:
+            return float(value)
+        raise ConfigError(f"{name} must be a number of seconds from 0 to 10.")
+    if isinstance(value, str):
+        return value
+    raise ConfigError(f"{name} must be text.")
+
+
+def parse_config(text: str) -> dict[str, dict[str, Any]]:
+    """Merge a config.toml over the defaults, rejecting unknown or invalid settings."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML: {exc}") from exc
+    config = default_config()
+    for section, values in data.items():
+        if section not in CONFIG_SCHEMA or not isinstance(values, dict):
+            raise ConfigError(f"Unknown section [{section}]. Valid: {', '.join(CONFIG_SCHEMA)}.")
+        for key, value in values.items():
+            if key not in CONFIG_SCHEMA[section]:
+                raise ConfigError(
+                    f"Unknown setting {section}.{key}. Valid: {', '.join(CONFIG_SCHEMA[section])}."
+                )
+            config[section][key] = check_config_value(
+                f"{section}.{key}", value, CONFIG_SCHEMA[section][key][1]
+            )
+    return config
+
+
+def load_config(path: Path = CONFIG_PATH) -> dict[str, dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default_config()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Cannot read {path}: {exc}") from exc
+    try:
+        return parse_config(text)
+    except ConfigError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+# Replaced by the user's settings in main().
+CONFIG = default_config()
+
+
+ANSI_THEME_ALIASES: dict[str, str] = {
+    "red": "color1",
+    "green": "color2",
+    "yellow": "color3",
+    "blue": "color4",
+    "magenta": "color5",
+    "cyan": "color6",
+    "bright_red": "color9",
+    "bright_green": "color10",
+    "bright_yellow": "color11",
+    "bright_blue": "color12",
+    "bright_magenta": "color13",
+    "bright_cyan": "color14",
+}
+
+
+def parse_theme_toml(text: str, theme_dir: Path | None = None) -> dict[str, str]:
+    """Parse a colors.toml, filling semantic names from color0..color15 and guessing light/dark mode."""
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"\s*(?:#.*)?$', line)
+        if m:
+            result[m.group(1)] = m.group(2)
+
+    for semantic, ansi_key in ANSI_THEME_ALIASES.items():
+        if semantic not in result and ansi_key in result:
+            result[semantic] = result[ansi_key]
+
+    if "mode" not in result:
+        if theme_dir is not None and (theme_dir / "light.mode").is_file():
+            result["mode"] = "light"
+        elif "background" in result:
+            with contextlib.suppress(ValueError):
+                r, g, b = parse_color(result["background"], theme=result)
+                luma = 0.299 * r + 0.587 * g + 0.114 * b
+                result["mode"] = "light" if luma >= 128 else "dark"
+
+    return result
+
+
+def theme_paths() -> tuple[Path, ...]:
+    custom = CONFIG["theme"]["file"]
+    return (Path(custom).expanduser(),) if custom else THEME_COLORS_PATHS
+
+
+def read_theme() -> dict[str, str]:
+    """Read the key = "value" pairs of the active theme (Omarchy's unless theme.file is set)."""
+    for path in theme_paths():
+        if path.is_file():
+            result = parse_theme_toml(
+                path.read_text(encoding="utf-8", errors="ignore"),
+                theme_dir=path.parent,
+            )
+            result["_path"] = str(path)
+            return result
+    return {}
+
+
+def is_literal_color(value: str) -> bool:
+    return value.startswith("#") or "," in value
+
+
+def theme_color(token: str, theme: dict[str, str]) -> tuple[int, int, int]:
+    """A theme color by name, or a literal #RRGGBB / R,G,B."""
+    return parse_color(token if is_literal_color(token) else f"theme:{token}", theme=theme)
+
+
+def fallback_rgb() -> tuple[int, int, int]:
+    """Main theme color, or white when there is no usable theme."""
+    with contextlib.suppress(ValueError):
+        return theme_color(CONFIG["theme"]["main"], read_theme())
+    return WHITE
+
+
+def parse_color(spec: str, theme: dict[str, str] | None = None) -> tuple[int, int, int]:
+    """Accept a color name, #RRGGBB, R,G,B or theme:<token>."""
+    raw = spec.strip().lower()
+    if raw.startswith("theme:"):
+        token = spec.strip().split(":", 1)[1].strip() or "accent"
+        th = theme if theme is not None else read_theme()
+        if token not in th:
+            where = th.get("_path") or "no theme file found; set theme.file in config.toml"
+            raise ValueError(f"Theme color '{token}' not found ({where}).")
+        raw = th[token].strip().lower()
+
+    if raw in NAMED_COLORS:
+        return NAMED_COLORS[raw]
+
+    hex_match = re.fullmatch(r"#?([0-9a-f]{6})", raw)
+    if hex_match:
+        h = hex_match.group(1)
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+    rgb_parts = re.split(r"[\s,]+", raw)
+    if len(rgb_parts) == 3 and all(p.isdigit() for p in rgb_parts):
+        vals = tuple(int(p) for p in rgb_parts)
+        if all(0 <= v <= 255 for v in vals):
+            return vals  # type: ignore[return-value]
+
+    valid_names = ", ".join(sorted(NAMED_COLORS))
+    raise ValueError(
+        f"Invalid color: '{spec}'. Use #RRGGBB, R,G,B, theme:accent or a name ({valid_names})."
+    )
+
+
+def find_krom_hidraw() -> Path | None:
+    """Find the /dev/hidraw* node of the RGB interface (0c45:6523, Usage Page 0xFF1C)."""
+    for node in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        try:
+            uevent = (node / "device" / "uevent").read_text(encoding="utf-8", errors="ignore")
+            desc = (node / "device" / "report_descriptor").read_bytes()
+        except OSError:
+            continue
+        hid_id = next((l.split("=", 1)[1] for l in uevent.splitlines() if l.startswith("HID_ID=")), "")
+        parts = hid_id.split(":")
+        if len(parts) != 3:
+            continue
+        try:
+            vid, pid = int(parts[1], 16), int(parts[2], 16)
+        except ValueError:
+            continue
+        if (vid, pid) == (TARGET_VID, TARGET_PID) and VENDOR_USAGE_PAGE in desc:
+            return Path(f"/dev/{node.name}")
+    return None
+
+
+def find_krom_led(name: str = "scrolllock") -> str | None:
+    """Find the keyboard's own indicator LED in /sys/class/leds/."""
+    for p in sorted(Path("/sys/class/leds").glob(f"input*::{name}")):
+        try:
+            if "0C45:6523" in str(p.resolve()).upper():
+                return p.name
+        except OSError:
+            continue
+    return None
+
+
+def compute_checksum(buf: bytearray) -> None:
+    """EVision checksum: signed sum of bytes[3..63] as a little-endian uint16."""
+    total = 0
+    for b in buf[3:]:
+        total += b - 256 if b >= 128 else b
+    total &= 0xFFFF
+    buf[1] = total & 0xFF
+    buf[2] = total >> 8
+
+
+def encode_zone_buffer(zones: list[tuple[int, int, int]]) -> bytes:
+    """Encode the 6 physical zones into 36 bytes (slots 0..11)."""
+    if len(zones) != CUSTOM_ZONE_COUNT:
+        raise ValueError(f"Expected exactly {CUSTOM_ZONE_COUNT} zones (got {len(zones)}).")
+    out = bytearray()
+    for rgb in zones:
+        r, g, b = (max(0, min(255, int(c))) for c in rgb)
+        out.extend(bytes((r, g, b)) * CUSTOM_ZONE_SLOTS)
+    return bytes(out)
+
+
+def resolve_theme_brightness(
+    mode: str | None,
+    override: int | None = None,
+    light_brightness: int | None = None,
+    dark_brightness: int | None = None,
+) -> int:
+    if override is not None:
+        return max(1, min(4, int(override)))
+    norm = (mode or "").strip().lower()
+    if norm == "light":
+        level = CONFIG["theme"]["light_brightness"] if light_brightness is None else light_brightness
+        return max(1, min(4, int(level)))
+    if norm == "dark":
+        level = CONFIG["theme"]["dark_brightness"] if dark_brightness is None else dark_brightness
+        return max(1, min(4, int(level)))
+    return DEFAULT_UNKNOWN_BRIGHTNESS
+
+
+@contextlib.contextmanager
+def device_lock(timeout: float = 3.0):
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise KromError("Timed out waiting for another krom-rgb to finish.")
+                time.sleep(0.02)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+class KromDevice:
+    def __init__(self, path: Path | None = None):
+        dev = path or find_krom_hidraw()
+        if dev is None:
+            raise DeviceNotFoundError("Krom Khaido keyboard (0c45:6523) not found.")
+        self.path = dev
+        try:
+            self.fd = os.open(str(dev), os.O_RDWR)
+        except PermissionError as exc:
+            raise DevicePermissionError(
+                f"No permission on {dev}. Install udev/70-krom-rgb.rules (./install.sh --udev)."
+            ) from exc
+        except OSError as exc:
+            raise KromError(f"Cannot open {dev}: {exc}") from exc
+
+    def close(self) -> None:
+        if getattr(self, "fd", None) is not None:
+            os.close(self.fd)
+            self.fd = None  # type: ignore[assignment]
+
+    def __enter__(self) -> "KromDevice":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def transfer(self, command: int, parameter: int = 0, data: bytes = b"") -> bytes:
+        buf = bytearray(PACKET_SIZE)
+        buf[0] = REPORT_ID
+        buf[3] = command
+        buf[4] = len(data)
+        buf[5] = parameter & 0xFF
+        buf[6] = parameter >> 8
+        buf[8 : 8 + len(data)] = data
+        compute_checksum(buf)
+        try:
+            os.write(self.fd, bytes(buf))
+            ready, _, _ = select.select([self.fd], [], [], 0.5)
+            return os.read(self.fd, PACKET_SIZE) if ready else b""
+        except OSError as exc:
+            raise KromError(f"HID error on {self.path}: {exc}") from exc
+
+    def read_config(self, offset: int = 0x00, size: int = 16) -> bytes:
+        buf = bytearray(PACKET_SIZE)
+        buf[0] = REPORT_ID
+        buf[3] = CMD_READ_CONFIG
+        buf[4] = size
+        buf[5] = offset & 0xFF
+        buf[6] = offset >> 8
+        compute_checksum(buf)
+        try:
+            self.transfer(CMD_BEGIN)
+            try:
+                os.write(self.fd, bytes(buf))
+                ready, _, _ = select.select([self.fd], [], [], 0.5)
+                rep = os.read(self.fd, PACKET_SIZE) if ready else b""
+            finally:
+                self.transfer(CMD_END)
+        except OSError as exc:
+            raise KromError(f"Cannot read settings from {self.path}: {exc}") from exc
+        return rep[8 : 8 + size] if len(rep) >= 8 + size else b""
+
+    def apply_raw_mode(
+        self,
+        mode_code: int,
+        rgb: tuple[int, int, int] = WHITE,
+        brightness: int = 3,
+        speed: int = 3,
+        direction: int = 0,
+        multicolor: bool = False,
+    ) -> None:
+        r, g, b = (max(0, min(255, int(c))) for c in rgb)
+        payload = bytes(
+            [
+                mode_code & 0xFF,
+                max(0, min(4, int(brightness))),
+                max(0, min(5, 6 - max(1, min(6, int(speed))))),
+                direction & 0xFF,
+                1 if multicolor else 0,
+                r,
+                g,
+                b,
+            ]
+        )
+        self.transfer(CMD_BEGIN)
+        try:
+            self.transfer(CMD_SET_PARAMETER, 0x00, payload)
+        finally:
+            self.transfer(CMD_END)
+
+    def apply_effect(
+        self,
+        effect: str,
+        rgb: tuple[int, int, int] = WHITE,
+        brightness: int = 3,
+        speed: int = 3,
+        direction: str = "right",
+        multicolor: bool = False,
+        off: bool = False,
+    ) -> None:
+        if effect not in EFFECTS:
+            raise ValueError(f"Unknown mode '{effect}'. Available: {', '.join(EFFECTS)}")
+        code, rnd_policy, dir_axis, _desc = EFFECTS[effect]
+        fw_brightness = 0 if off else max(1, min(4, int(brightness)))
+        rnd = rnd_policy == "always" or (rnd_policy == "optional" and multicolor)
+        fw_dir = DIRECTION_CODES[dir_axis].get(direction, 0) if dir_axis else 0
+        self.apply_raw_mode(
+            code,
+            rgb=rgb,
+            brightness=fw_brightness,
+            speed=speed,
+            direction=fw_dir,
+            multicolor=rnd,
+        )
+
+    def apply_zones(
+        self,
+        zones: list[tuple[int, int, int]],
+        brightness: int = 3,
+    ) -> None:
+        payload = encode_zone_buffer(zones)
+        self.transfer(CMD_BEGIN)
+        try:
+            self.transfer(CMD_WRITE_CUSTOM_COLORS, 0x00, payload)
+        finally:
+            self.transfer(CMD_END)
+        self.apply_raw_mode(
+            EFFECTS["custom"][0],
+            rgb=zones[0],
+            brightness=max(1, min(4, int(brightness))),
+        )
+
+
+def load_state(state_file: Path = STATE_FILE) -> dict[str, Any] | None:
+    if not state_file.is_file():
+        return None
+    try:
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_state(state: dict[str, Any], state_file: Path = STATE_FILE) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    fd, tmp_path = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=str(state_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, state_file)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def previous_state(kb: "KromDevice") -> dict[str, Any] | None:
+    """State to go back to after a temporary effect. Without a saved one, ask the keyboard and save it."""
+    saved = load_state()
+    if saved is not None:
+        return saved
+    raw = kb.read_config(0x00, 16)
+    if len(raw) < 8:
+        return None
+    state = {
+        "kind": "effect",
+        "source": "keyboard",
+        "mode_override": raw[0],
+        "hex": f"#{raw[5]:02x}{raw[6]:02x}{raw[7]:02x}",
+        "effect": mode_name_for_code(raw[0]) or f"0x{raw[0]:02x}",
+        "rgb": [raw[5], raw[6], raw[7]],
+        "brightness": raw[1],
+        "speed": max(1, min(6, 6 - raw[2])),
+        "direction": "left" if raw[3] == 1 else "right",
+        "multicolor": bool(raw[4]),
+    }
+    save_state(state)
+    return state
+
+
+def apply_state_dict(kb: KromDevice, state: dict[str, Any]) -> None:
+    if state.get("kind") == "off":
+        kb.apply_effect("static", (0, 0, 0), brightness=0, off=True)
+        return
+    if state.get("kind") == "zones":
+        raw_zones = state.get("zones", [])
+        zones = [tuple(int(c) for c in z) for z in raw_zones]
+        kb.apply_zones(zones, brightness=int(state.get("brightness", 3)))  # type: ignore[arg-type]
+        return
+    rgb = tuple(int(c) for c in state.get("rgb", WHITE))
+    if "mode_override" in state:
+        kb.apply_raw_mode(
+            int(state["mode_override"]),
+            rgb=rgb,  # type: ignore[arg-type]
+            brightness=int(state.get("brightness", 3)),
+            speed=int(state.get("speed", 3)),
+            direction=1 if state.get("direction") == "left" else 0,
+            multicolor=bool(state.get("multicolor", False)),
+        )
+        return
+    kb.apply_effect(
+        effect=str(state.get("effect", "static")),
+        rgb=rgb,  # type: ignore[arg-type]
+        brightness=int(state.get("brightness", 3)),
+        speed=int(state.get("speed", 3)),
+        direction=str(state.get("direction", "right")),
+        multicolor=bool(state.get("multicolor", False)),
+        off=False,
+    )
+
+
+def build_theme_state(
+    token: str | None = None,
+    brightness: int | None = None,
+    effect: str | None = None,
+    numpad_token: str | None = None,
+    light_brightness: int | None = None,
+    dark_brightness: int | None = None,
+    theme: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build the state for the active theme. Anything left as None comes from the config."""
+    token = token or CONFIG["theme"]["main"]
+    effect = effect or CONFIG["theme"]["effect"]
+    numpad_token = numpad_token or CONFIG["theme"]["numpad"]
+    th = theme if theme is not None else read_theme()
+    mode = th.get("mode", "unknown")
+    eff_brightness = resolve_theme_brightness(mode, brightness, light_brightness, dark_brightness)
+    rgb = theme_color(token, th)
+    main_hex = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+    want_split = (
+        effect == "static"
+        and str(numpad_token).strip().lower() not in ("none", "off", "single")
+        and (is_literal_color(numpad_token) or numpad_token.strip() in th)
+    )
+    if want_split:
+        np_tok = str(numpad_token).strip()
+        np_rgb = theme_color(np_tok, th)
+        np_hex = f"#{np_rgb[0]:02x}{np_rgb[1]:02x}{np_rgb[2]:02x}"
+        return {
+            "kind": "zones",
+            "source": f"theme:{token}+{np_tok}",
+            "theme_mode": mode,
+            "hex": main_hex,
+            "numpad_hex": np_hex,
+            "zones": [list(rgb)] * (CUSTOM_ZONE_COUNT - 1) + [list(np_rgb)],
+            "brightness": eff_brightness,
+        }
+
+    return {
+        "kind": "effect",
+        "source": f"theme:{token}",
+        "theme_mode": mode,
+        "hex": main_hex,
+        "effect": effect,
+        "rgb": list(rgb),
+        "brightness": eff_brightness,
+        "speed": 3,
+        "direction": "right",
+        "multicolor": False,
+    }
+
+
+def mode_name_for_code(code: int) -> str | None:
+    for name, (fw_code, _rnd, _axis, _desc) in EFFECTS.items():
+        if fw_code == code:
+            return name
+    return None
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    dev = find_krom_hidraw()
+    writable = bool(dev and os.access(dev, os.R_OK | os.W_OK))
+    theme = read_theme()
+    saved = load_state()
+    leds = {name: find_krom_led(name) for name in INDICATOR_LEDS}
+    info = {
+        "model": "Krom Khaido (NXKROMKHAIDO)",
+        "vid_pid": f"{TARGET_VID:04x}:{TARGET_PID:04x}",
+        "connected": dev is not None,
+        "device": str(dev) if dev else None,
+        "writable": writable,
+        "indicator_leds": leds,
+        "theme": {
+            "mode": theme.get("mode"),
+            "accent": theme.get("accent"),
+            "path": theme.get("_path"),
+        },
+        "saved_state": saved,
+    }
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Krom Khaido ({info['vid_pid']}): {'connected' if info['connected'] else 'not found'}")
+    if dev:
+        print(f"  HID device : {dev} ({'read/write OK' if writable else 'no permission'})")
+    if leds.get("scrolllock"):
+        print(f"  LEDs       : {leds['scrolllock']} (and capslock/numlock)")
+    if theme:
+        print(f"  Theme      : mode={theme.get('mode', '?')} · accent={theme.get('accent', '?')}")
+    if saved:
+        desc = saved.get("kind")
+        if desc == "effect":
+            desc = f"{saved.get('effect')} {saved.get('hex', '')} brightness={saved.get('brightness')}/4"
+            if saved.get("source"):
+                desc += f" ({saved['source']})"
+        elif desc == "zones":
+            desc = f"zones {saved.get('hex', '')}"
+            if saved.get("numpad_hex"):
+                desc += f" + numpad {saved['numpad_hex']}"
+            desc += f" brightness={saved.get('brightness')}/4"
+            if saved.get("source"):
+                desc += f" ({saved['source']})"
+        print(f"  Last state : {desc}")
+    else:
+        print("  Last state : (nothing saved yet)")
+    return 0
+
+
+def cmd_modes(args: argparse.Namespace) -> int:
+    if args.json:
+        data = [
+            {"name": name, "code_hex": f"0x{code:02x}", "description": desc}
+            for name, (code, _rnd, _axis, desc) in EFFECTS.items()
+        ]
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    print("Native modes of the Krom Khaido (0x01..0x08):")
+    for name, (code, _rnd, _axis, desc) in EFFECTS.items():
+        print(f"  0x{code:02x}  {name:<10}  {desc}")
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    with device_lock():
+        with KromDevice() as kb:
+            raw = kb.read_config(0x00, 16)
+    if len(raw) < 8:
+        raise KromError("The keyboard did not return valid settings.")
+    info = {
+        "mode_hex": f"0x{raw[0]:02x}",
+        "mode_dec": raw[0],
+        "mode_name": mode_name_for_code(raw[0]),
+        "brightness": raw[1],
+        "speed": max(1, min(6, 6 - raw[2])),
+        "speed_fw": raw[2],
+        "direction": "left" if raw[3] == 1 else "right",
+        "multicolor": bool(raw[4]),
+        "rgb": [raw[5], raw[6], raw[7]],
+        "hex": f"#{raw[5]:02x}{raw[6]:02x}{raw[7]:02x}",
+        "raw_hex": raw.hex(" "),
+    }
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        label = f" [{info['mode_name']}]" if info["mode_name"] else ""
+        print(
+            f"Firmware -> mode={info['mode_hex']}{label} · "
+            f"brightness={info['brightness']}/4 · speed={info['speed']}/6 · "
+            f"dir={info['direction']} · multicolor={int(info['multicolor'])} · color={info['hex']}"
+        )
+    return 0
+
+
+def cmd_theme(args: argparse.Namespace) -> int:
+    numpad_tok = "none" if args.single else args.numpad
+    state = build_theme_state(
+        token=args.main,
+        brightness=args.brightness,
+        effect=args.effect,
+        numpad_token=numpad_tok,
+        light_brightness=args.light_brightness,
+        dark_brightness=args.dark_brightness,
+    )
+    if args.dry_run:
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+        return 0
+    with device_lock():
+        with KromDevice() as kb:
+            apply_state_dict(kb, state)
+        save_state(state)
+    if not args.quiet:
+        if state["kind"] == "zones":
+            print(
+                f"Theme applied ({state['theme_mode']}): {state['source']} "
+                f"(body={state['hex']}, numpad={state['numpad_hex']}) · brightness {state['brightness']}/4"
+            )
+        else:
+            print(
+                f"Theme applied ({state['theme_mode']}): {state['source']} ({state['hex']}) · "
+                f"{state['effect']} · brightness {state['brightness']}/4"
+            )
+    return 0
+
+
+def cmd_zones(args: argparse.Namespace) -> int:
+    theme = read_theme()
+    parsed = [parse_color(c, theme=theme) for c in args.colors]
+    if len(parsed) == 2:
+        zones = [parsed[0]] * (CUSTOM_ZONE_COUNT - 1) + [parsed[1]]
+        numpad_hex = f"#{parsed[1][0]:02x}{parsed[1][1]:02x}{parsed[1][2]:02x}"
+    elif len(parsed) == CUSTOM_ZONE_COUNT:
+        zones = parsed
+        numpad_hex = f"#{parsed[-1][0]:02x}{parsed[-1][1]:02x}{parsed[-1][2]:02x}"
+    else:
+        raise ValueError("Use 2 colors (<body> <numpad>) or 6 colors (<z1>..<z6>).")
+    main_hex = f"#{zones[0][0]:02x}{zones[0][1]:02x}{zones[0][2]:02x}"
+    state = {
+        "kind": "zones",
+        "source": f"zones:{' '.join(args.colors)}",
+        "hex": main_hex,
+        "numpad_hex": numpad_hex,
+        "zones": [list(z) for z in zones],
+        "brightness": args.brightness,
+    }
+    with device_lock():
+        with KromDevice() as kb:
+            apply_state_dict(kb, state)
+        if not args.no_save:
+            save_state(state)
+    if not args.quiet:
+        print(f"Zones applied: body={main_hex}, numpad={numpad_hex} · brightness {args.brightness}/4")
+    return 0
+
+
+def cmd_color(args: argparse.Namespace) -> int:
+    color_str = " ".join(args.color)
+    rgb = parse_color(color_str)
+    if rgb == (0, 0, 0):
+        return cmd_off(args)
+    state = {
+        "kind": "effect",
+        "source": f"color:{color_str}",
+        "hex": f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}",
+        "effect": args.effect,
+        "rgb": list(rgb),
+        "brightness": args.brightness,
+        "speed": args.speed,
+        "direction": "right",
+        "multicolor": False,
+    }
+    with device_lock():
+        with KromDevice() as kb:
+            apply_state_dict(kb, state)
+        if not args.no_save:
+            save_state(state)
+    if not args.quiet:
+        print(f"Color applied: {state['hex']} ({rgb[0]},{rgb[1]},{rgb[2]}) · {args.effect} · brightness {args.brightness}/4")
+    return 0
+
+
+def cmd_effect(args: argparse.Namespace) -> int:
+    rgb = parse_color(args.color) if args.color else fallback_rgb()
+    state = {
+        "kind": "effect",
+        "source": f"effect:{args.name}",
+        "hex": f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}",
+        "effect": args.name,
+        "rgb": list(rgb),
+        "brightness": args.brightness,
+        "speed": args.speed,
+        "direction": args.direction,
+        "multicolor": args.multicolor,
+    }
+    with device_lock():
+        with KromDevice() as kb:
+            apply_state_dict(kb, state)
+        if not args.no_save:
+            save_state(state)
+    if not args.quiet:
+        print(f"Mode applied: {args.name} · brightness {args.brightness}/4 · speed {args.speed}/6")
+    return 0
+
+
+def cmd_off(args: argparse.Namespace) -> int:
+    state = {"kind": "off"}
+    with device_lock():
+        with KromDevice() as kb:
+            apply_state_dict(kb, state)
+        if not getattr(args, "no_save", False):
+            save_state(state)
+    if not args.quiet:
+        print("Lights off.")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    saved = load_state() or build_theme_state()
+    with device_lock():
+        with KromDevice() as kb:
+            apply_state_dict(kb, saved)
+    if not args.quiet:
+        print("State restored.")
+    return 0
+
+
+def cmd_flash(args: argparse.Namespace) -> int:
+    if getattr(args, "skip_if_voxtype_active", False):
+        if read_voxtype_state(default_voxtype_state_path()) != "idle":
+            if not args.quiet:
+                print("Flash skipped: Voxtype is active.")
+            return 0
+
+    rgb = parse_color(args.color)
+
+    interrupted = False
+
+    def _handle_sig(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    old_int = signal.signal(signal.SIGINT, _handle_sig)
+    old_term = signal.signal(signal.SIGTERM, _handle_sig)
+    try:
+        with device_lock():
+            if getattr(args, "skip_if_voxtype_active", False):
+                if read_voxtype_state(default_voxtype_state_path()) != "idle":
+                    if not args.quiet:
+                        print("Flash skipped: Voxtype is active.")
+                    return 0
+            with KromDevice() as kb:
+                prev = previous_state(kb)
+                try:
+                    for i in range(max(1, args.blinks)):
+                        if interrupted:
+                            break
+                        kb.apply_effect("static", rgb, brightness=args.brightness)
+                        time.sleep(args.on_time)
+                        if i < args.blinks - 1 and not interrupted:
+                            kb.apply_effect("static", (0, 0, 0), brightness=0, off=True)
+                            time.sleep(args.off_time)
+                finally:
+                    voxtype_took_over = (
+                        getattr(args, "skip_if_voxtype_active", False)
+                        and read_voxtype_state(default_voxtype_state_path()) != "idle"
+                    )
+                    if prev is not None and not voxtype_took_over:
+                        apply_state_dict(kb, prev)
+    finally:
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+
+    if not args.quiet:
+        print(f"Flash ({args.color} x{args.blinks}) done, state restored.")
+    return 0
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    """Flash the color configured for an event. Other tools only need to know the event name."""
+    settings = CONFIG["notify"]
+    color = settings[args.event]
+    if color.strip().lower() == "none":
+        return 0
+    args.color = color
+    for key in ("blinks", "on_time", "off_time", "brightness"):
+        setattr(args, key, settings[key])
+    return cmd_flash(args)
+
+
+def set_led(led_dev: str, value: int) -> None:
+    try:
+        subprocess.run(["brightnessctl", "-q", "-d", led_dev, "set", str(value)], check=True)
+    except FileNotFoundError as exc:
+        raise KromError("The led command needs brightnessctl.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise KromError(f"brightnessctl could not change {led_dev}.") from exc
+
+
+def cmd_led(args: argparse.Namespace) -> int:
+    led_dev = find_krom_led(args.name)
+    if not led_dev:
+        raise DeviceNotFoundError(f"Indicator LED '{args.name}' of the Krom Khaido not found.")
+    if args.action == "on":
+        set_led(led_dev, 1)
+    elif args.action == "off":
+        set_led(led_dev, 0)
+    else:
+        for _ in range(max(1, args.blinks)):
+            set_led(led_dev, 1)
+            time.sleep(args.interval)
+            set_led(led_dev, 0)
+            time.sleep(args.interval)
+    if not args.quiet:
+        print(f"LED {led_dev}: {args.action} OK.")
+    return 0
+
+
+def cmd_raw_mode(args: argparse.Namespace) -> int:
+    code = int(args.code, 0)
+    rgb = parse_color(args.color) if args.color else fallback_rgb()
+    with device_lock():
+        with KromDevice() as kb:
+            kb.apply_raw_mode(
+                code,
+                rgb=rgb,
+                brightness=args.brightness,
+                speed=args.speed,
+                direction=1 if args.direction == "left" else 0,
+                multicolor=args.multicolor,
+            )
+    if not args.quiet:
+        print(f"Raw mode 0x{code:02x} applied (rgb={rgb}, brightness={args.brightness}/4).")
+    return 0
+
+
+def default_voxtype_state_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime_dir) / "voxtype" / "state"
+
+
+def normalize_voxtype_state(raw: str | None) -> str:
+    """Reduce the contents of voxtype/state to recording, transcribing or idle."""
+    value = (raw or "").strip().lower()
+    if value in ("recording", "transcribing"):
+        return value
+    return "idle"
+
+
+def read_voxtype_state(path: Path) -> str:
+    try:
+        return normalize_voxtype_state(path.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return "idle"
+
+
+def read_voxtype_max_duration(
+    config_path: Path = VOXTYPE_CONFIG_PATH,
+    default: int = DEFAULT_VOXTYPE_MAX_DURATION,
+) -> int:
+    """Read max_duration_secs from ~/.config/voxtype/config.toml, if present."""
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return default
+    m = re.search(r"^\s*max_duration_secs\s*=\s*(\d+)\b", text, flags=re.MULTILINE)
+    if m:
+        val = int(m.group(1))
+        if val > 0:
+            return val
+    return default
+
+
+def parse_inotify_events(buf: bytes) -> list[tuple[int, int, str]]:
+    """Decode a buffer of struct inotify_event into [(wd, mask, name), ...]."""
+    events: list[tuple[int, int, str]] = []
+    offset = 0
+    hdr_size = _INOTIFY_EVENT_HDR.size
+    total = len(buf)
+    while offset + hdr_size <= total:
+        wd, mask, _cookie, name_len = _INOTIFY_EVENT_HDR.unpack_from(buf, offset)
+        offset += hdr_size
+        raw_name = buf[offset : offset + name_len]
+        offset += name_len
+        name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        events.append((wd, mask, name))
+    return events
+
+
+class _DirInotify:
+    """Minimal wrapper around libc inotify to watch one directory."""
+
+    def __init__(self, directory: Path):
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        self._libc = libc
+        fd = libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        self.fd = fd
+        wd = libc.inotify_add_watch(fd, os.fsencode(str(directory)), _INOTIFY_DIR_MASK)
+        if wd < 0:
+            err = ctypes.get_errno()
+            os.close(fd)
+            raise OSError(err, os.strerror(err))
+        self.wd = wd
+
+    def close(self) -> None:
+        if getattr(self, "fd", -1) >= 0:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> "_DirInotify":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def wait_events(self, timeout: float = 1.0) -> list[tuple[int, int, str]] | None:
+        """Wait up to `timeout` seconds for events. Returns None on timeout."""
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if not ready:
+            return None
+        try:
+            data = os.read(self.fd, 4096)
+        except BlockingIOError:
+            return []
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EINTR):
+                return []
+            raise
+        return parse_inotify_events(data)
+
+
+def apply_voxtype_state(
+    state: str,
+    recording_rgb: tuple[int, int, int],
+    transcribing_rgb: tuple[int, int, int],
+    brightness_override: int | None = None,
+    light_brightness: int = 4,
+    dark_brightness: int = 3,
+    recording_effect: str = "breathing",
+    recording_speed: int = 4,
+    warning_rgb: tuple[int, int, int] | None = None,
+    warning_effect: str = "breathing",
+    warning_speed: int = 6,
+    transcribing_effect: str = "static",
+) -> bool:
+    """Show the lighting for a Voxtype state, or restore the saved state when idle."""
+    try:
+        with device_lock():
+            with KromDevice() as kb:
+                if state != "idle":
+                    previous_state(kb)
+                if state == "recording":
+                    mode = read_theme().get("mode")
+                    br = resolve_theme_brightness(mode, brightness_override, light_brightness, dark_brightness)
+                    kb.apply_effect(recording_effect, recording_rgb, brightness=br, speed=recording_speed)
+                elif state == "recording_warning":
+                    warn_rgb = warning_rgb if warning_rgb is not None else recording_rgb
+                    kb.apply_effect(warning_effect, warn_rgb, brightness=4, speed=warning_speed)
+                elif state == "transcribing":
+                    mode = read_theme().get("mode")
+                    br = resolve_theme_brightness(mode, brightness_override, light_brightness, dark_brightness)
+                    kb.apply_effect(transcribing_effect, transcribing_rgb, brightness=br, speed=5)
+                else:
+                    saved = load_state() or build_theme_state()
+                    apply_state_dict(kb, saved)
+        return True
+    except DeviceNotFoundError:
+        return False
+    except (DevicePermissionError, KromError, ValueError) as exc:
+        print(f"krom-rgb watch-voxtype: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def cmd_watch_voxtype(args: argparse.Namespace) -> int:
+    state_path = Path(args.state_file) if args.state_file else default_voxtype_state_path()
+    recording_rgb = parse_color(args.recording_color)
+    warning_rgb = parse_color(args.warning_color)
+    transcribing_rgb = parse_color(args.transcribing_color)
+    target_name = state_path.name
+    parent_dir = state_path.parent
+
+    stop = False
+
+    def _handle_stop(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    old_int = signal.signal(signal.SIGINT, _handle_stop)
+    old_term = signal.signal(signal.SIGTERM, _handle_stop)
+
+    last_state = "idle"
+    recording_started_at: float | None = None
+    warn_after_secs: float | None = None
+    warning_triggered = False
+
+    def _apply(visual_state: str) -> None:
+        apply_voxtype_state(
+            visual_state,
+            recording_rgb=recording_rgb,
+            transcribing_rgb=transcribing_rgb,
+            brightness_override=args.brightness,
+            light_brightness=args.light_brightness,
+            dark_brightness=args.dark_brightness,
+            recording_effect=args.recording_effect,
+            recording_speed=args.recording_speed,
+            warning_rgb=warning_rgb,
+            warning_effect=args.warning_effect,
+            warning_speed=args.warning_speed,
+            transcribing_effect=args.transcribing_effect,
+        )
+
+    def _sync(force_active: bool = False) -> None:
+        nonlocal last_state, recording_started_at, warn_after_secs, warning_triggered
+        new_state = read_voxtype_state(state_path)
+        if new_state == last_state and not (force_active and new_state != "idle"):
+            return
+        if not args.quiet:
+            print(f"voxtype: {last_state} -> {new_state}", flush=True)
+        if new_state == "recording":
+            recording_started_at = time.monotonic()
+            warning_triggered = False
+            max_dur = args.max_duration if args.max_duration is not None else read_voxtype_max_duration()
+            if args.warning_seconds > 0 and max_dur > args.warning_seconds:
+                warn_after_secs = float(max_dur - args.warning_seconds)
+            else:
+                warn_after_secs = None
+        else:
+            recording_started_at = None
+            warn_after_secs = None
+            warning_triggered = False
+        _apply(new_state)
+        last_state = new_state
+
+    def _check_warning() -> float:
+        nonlocal warning_triggered
+        if (
+            last_state != "recording"
+            or warning_triggered
+            or recording_started_at is None
+            or warn_after_secs is None
+        ):
+            return 1.0
+        remaining = warn_after_secs - (time.monotonic() - recording_started_at)
+        if remaining <= 0:
+            warning_triggered = True
+            if not args.quiet:
+                print(
+                    f"voxtype: running out of time (<= {args.warning_seconds}s)",
+                    flush=True,
+                )
+            _apply("recording_warning")
+            return 1.0
+        return min(1.0, max(0.05, remaining))
+
+    try:
+        if not args.quiet:
+            print(f"Watching Voxtype state at {state_path}...", flush=True)
+        _sync(force_active=True)
+
+        while not stop:
+            if not parent_dir.is_dir():
+                if last_state != "idle":
+                    _sync()
+                time.sleep(0.5)
+                continue
+
+            try:
+                with _DirInotify(parent_dir) as watcher:
+                    _sync()
+                    while not stop:
+                        wait_timeout = _check_warning()
+                        events = watcher.wait_events(timeout=wait_timeout)
+                        if events is None:
+                            if not parent_dir.is_dir():
+                                break
+                            continue
+                        reattach = False
+                        relevant = False
+                        for _wd, mask, name in events:
+                            if mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED):
+                                reattach = True
+                                relevant = True
+                            elif name == target_name:
+                                relevant = True
+                        if relevant:
+                            _sync()
+                        if reattach:
+                            break
+            except OSError:
+                _sync()
+                _check_warning()
+                time.sleep(0.25)
+    finally:
+        if last_state != "idle":
+            _apply("idle")
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    rgb = parse_color(args.color) if args.color else fallback_rgb()
+    start, end = int(args.start, 0), int(args.end, 0)
+    print(f"Scanning modes 0x{start:02x}..0x{end:02x} (Enter = next, q = quit):")
+    with device_lock():
+        with KromDevice() as kb:
+            prev = previous_state(kb)
+            try:
+                for code in range(start, end + 1):
+                    kb.apply_raw_mode(code, rgb=rgb, brightness=args.brightness, speed=3)
+                    ans = input(f"  -> mode=0x{code:02x} ({code:2d}) active. What do you see? [Enter / q]: ").strip().lower()
+                    if ans == "q":
+                        break
+            except (KeyboardInterrupt, EOFError):
+                print("\nScan interrupted.")
+            finally:
+                if prev is not None:
+                    apply_state_dict(kb, prev)
+                    print("Previous state restored.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    theme, voxtype = CONFIG["theme"], CONFIG["voxtype"]
+
+    p = argparse.ArgumentParser(
+        prog="krom-rgb",
+        description="Control the RGB lighting and LEDs of the Krom Khaido keyboard (0c45:6523).",
+        epilog=f"Defaults can be changed in {CONFIG_PATH}.",
+    )
+    p.add_argument(
+        "--if-present",
+        action="store_true",
+        help="Exit with code 0 when the keyboard is not connected.",
+    )
+    p.add_argument("-q", "--quiet", action="store_true", help="Do not print informational output.")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add(name: str, func, help_text: str) -> argparse.ArgumentParser:
+        parser = sub.add_parser(name, help=help_text, description=help_text)
+        parser.set_defaults(func=func)
+        return parser
+
+    def add_brightness(parser: argparse.ArgumentParser, default: int | None = 3, note: str = "") -> None:
+        parser.add_argument(
+            "-b", "--brightness", type=int, default=default, choices=BRIGHTNESS, help=f"Brightness.{note}"
+        )
+
+    def add_day_night(parser: argparse.ArgumentParser, settings: dict[str, Any]) -> None:
+        for mode in ("light", "dark"):
+            parser.add_argument(
+                f"--{mode}-brightness",
+                type=int,
+                default=settings[f"{mode}_brightness"],
+                choices=BRIGHTNESS,
+                help=f"Brightness with a {mode} theme (default: %(default)s).",
+            )
+
+    def add_no_save(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--no-save", action="store_true", help="Do not overwrite the saved state.")
+
+    s_status = add("status", cmd_status, "Show the keyboard, its permissions, the theme and the last state.")
+    s_modes = add("modes", cmd_modes, "List the 8 native modes.")
+    s_read = add("read", cmd_read, "Read the current mode and color from the keyboard.")
+    for parser in (s_status, s_modes, s_read):
+        parser.add_argument("--json", action="store_true", help="Print JSON.")
+
+    s_theme = add("theme", cmd_theme, "Apply the colors of the active theme.")
+    s_theme.add_argument("--main", default=theme["main"], help="Theme color for the keyboard (default: %(default)s).")
+    s_theme.add_argument(
+        "--numpad",
+        default=theme["numpad"],
+        help="Theme color for the numpad, or 'none' to use a single color (default: %(default)s).",
+    )
+    s_theme.add_argument("--single", action="store_true", help="Same as --numpad none.")
+    add_brightness(s_theme, None, " Overrides the light/dark values.")
+    add_day_night(s_theme, theme)
+    s_theme.add_argument("-e", "--effect", default=theme["effect"], choices=THEME_EFFECTS)
+    s_theme.add_argument("--dry-run", action="store_true", help="Print the state without touching the keyboard.")
+
+    s_zones = add("zones", cmd_zones, "Set 2 colors (body + numpad) or all 6 zones.")
+    s_zones.add_argument("colors", nargs="+", help="2 colors (<body> <numpad>) or 6 colors (<z1>..<z6>).")
+    add_brightness(s_zones)
+    add_no_save(s_zones)
+
+    s_color = add("color", cmd_color, "Set a single color.")
+    s_color.add_argument("color", nargs="+", help="Name (red, blue...), #RRGGBB, R,G,B or theme:<token>.")
+    add_brightness(s_color)
+    s_color.add_argument("-e", "--effect", default="static", choices=tuple(EFFECTS))
+    s_color.add_argument("-s", "--speed", type=int, default=3, choices=SPEED)
+    add_no_save(s_color)
+
+    s_eff = add("effect", cmd_effect, "Activate one of the 8 native modes.")
+    s_eff.add_argument("name", choices=tuple(EFFECTS))
+    s_eff.add_argument("-c", "--color", default=None, help="Base color (default: main theme color, or white).")
+    add_brightness(s_eff)
+    s_eff.add_argument("-s", "--speed", type=int, default=3, choices=SPEED)
+    s_eff.add_argument("-d", "--direction", default="right", choices=("left", "right"))
+    s_eff.add_argument("-m", "--multicolor", action="store_true", help="Multicolor, if the mode supports it.")
+    add_no_save(s_eff)
+
+    s_off = add("off", cmd_off, "Turn the RGB lighting off.")
+    add_no_save(s_off)
+
+    add("restore", cmd_restore, "Restore the last saved state, or the theme if there is none.")
+
+    skip_help = "Do nothing while Voxtype is recording or transcribing."
+
+    s_flash = add("flash", cmd_flash, "Flash a color, then restore the previous state.")
+    s_flash.add_argument("color", help="Color (red, amber, #ff0055...).")
+    s_flash.add_argument("--blinks", type=int, default=2, help="Number of flashes (default: %(default)s).")
+    s_flash.add_argument("--on-time", type=float, default=0.35, help="Seconds on per flash.")
+    s_flash.add_argument("--off-time", type=float, default=0.18, help="Seconds off between flashes.")
+    add_brightness(s_flash, 4)
+    s_flash.add_argument("--skip-if-voxtype-active", action="store_true", help=skip_help)
+
+    s_notify = add("notify", cmd_notify, "Flash the color configured for an event ([notify] in the config).")
+    s_notify.add_argument("event", choices=("done", "waiting"))
+    s_notify.add_argument("--skip-if-voxtype-active", action="store_true", help=skip_help)
+
+    s_led = add("led", cmd_led, "Control the 3 indicator LEDs (needs brightnessctl).")
+    s_led.add_argument("name", choices=INDICATOR_LEDS)
+    s_led.add_argument("action", choices=("on", "off", "blink"))
+    s_led.add_argument("--blinks", type=int, default=3)
+    s_led.add_argument("--interval", type=float, default=0.22)
+
+    s_raw = add("raw-mode", cmd_raw_mode, "Send a raw mode code (for exploring the firmware).")
+    s_raw.add_argument("code", help="Code in hex (0x01) or decimal (1).")
+    s_raw.add_argument("-c", "--color", default=None)
+    s_raw.add_argument("-b", "--brightness", type=int, default=3, choices=range(0, 5))
+    s_raw.add_argument("-s", "--speed", type=int, default=3, choices=SPEED)
+    s_raw.add_argument("-d", "--direction", default="right", choices=("left", "right"))
+    s_raw.add_argument("-m", "--multicolor", action="store_true")
+
+    s_scan = add("scan", cmd_scan, "Step through mode codes interactively.")
+    s_scan.add_argument("-c", "--color", default=None)
+    add_brightness(s_scan)
+    s_scan.add_argument("--start", default="0x01")
+    s_scan.add_argument("--end", default="0x08")
+
+    s_vox = add("watch-voxtype", cmd_watch_voxtype, "Show the Voxtype dictation state on the keyboard.")
+    s_vox.add_argument(
+        "--state-file", default=None, help="Voxtype state file (default: $XDG_RUNTIME_DIR/voxtype/state)."
+    )
+    for phase, effects in (("recording", THEME_EFFECTS), ("warning", SOLID_EFFECTS), ("transcribing", SOLID_EFFECTS)):
+        s_vox.add_argument(
+            f"--{phase}-color", default=voxtype[f"{phase}_color"], help="Color (default: %(default)s)."
+        )
+        s_vox.add_argument(
+            f"--{phase}-effect",
+            default=voxtype[f"{phase}_effect"],
+            choices=effects,
+            help="Effect (default: %(default)s).",
+        )
+    for phase in ("recording", "warning"):
+        s_vox.add_argument(
+            f"--{phase}-speed",
+            type=int,
+            default=voxtype[f"{phase}_speed"],
+            choices=SPEED,
+            help="Effect speed (default: %(default)s).",
+        )
+    s_vox.add_argument(
+        "--warning-seconds",
+        type=int,
+        default=voxtype["warning_seconds"],
+        help="Warn when this many seconds are left; 0 disables it (default: %(default)s).",
+    )
+    s_vox.add_argument(
+        "--max-duration",
+        type=int,
+        default=None,
+        help="Maximum recording length in seconds (default: read from ~/.config/voxtype/config.toml).",
+    )
+    add_brightness(s_vox, None, " Overrides the light/dark values.")
+    add_day_night(s_vox, voxtype)
+
+    return p
+
+
+# Commands that make sense without the keyboard. The watcher waits for it to come back.
+WORKS_UNPLUGGED = (cmd_status, cmd_modes, cmd_watch_voxtype)
+
+
+def main(argv: list[str] | None = None) -> int:
+    global CONFIG
+    config_error = None
+    try:
+        CONFIG = load_config()
+    except ConfigError as exc:
+        config_error = exc  # Reported after parsing, so --help always works.
+    args = build_parser().parse_args(argv)
+    if config_error:
+        print(f"krom-rgb: {config_error}", file=sys.stderr)
+        return 1
+    if args.if_present and args.func not in WORKS_UNPLUGGED and find_krom_hidraw() is None:
+        return 0
+    try:
+        return args.func(args)
+    except DeviceNotFoundError as exc:
+        if args.if_present:
+            return 0
+        print(f"krom-rgb: {exc}", file=sys.stderr)
+        return 2
+    except (DevicePermissionError, KromError, ValueError) as exc:
+        print(f"krom-rgb: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

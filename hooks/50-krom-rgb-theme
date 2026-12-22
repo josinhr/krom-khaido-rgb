@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Sync the Krom Khaido keyboard lighting with the active Omarchy theme.
+# Install with:
+#   omarchy hook install theme-set hooks/50-krom-rgb-theme
+#   omarchy hook install post-boot hooks/50-krom-rgb-theme
+set -u
+
+KROM_BIN="$HOME/.local/bin/krom-rgb"
+if [[ ! -x "$KROM_BIN" ]]; then
+  KROM_BIN="$(command -v krom-rgb 2>/dev/null || true)"
+fi
+
+if [[ -n "$KROM_BIN" && -x "$KROM_BIN" ]]; then
+  "$KROM_BIN" --if-present -q theme >/dev/null 2>&1 || true
+fi

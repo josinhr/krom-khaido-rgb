@@ -1,0 +1,32 @@
+# Copy to ~/.config/krom-rgb/config.toml and keep only what you want to change.
+# Every value below is the default. In [notify] and [voxtype], a color is a name (red,
+# blue...), "#RRGGBB", "R,G,B" or "theme:<token>".
+
+[theme]
+file = ""               # Any file with `name = "#RRGGBB"` lines. Empty: the active Omarchy theme.
+main = "accent"         # Theme color for the keyboard, or a fixed "#RRGGBB" or "R,G,B".
+numpad = "none"         # The same for the numpad. "none": one color everywhere.
+effect = "static"       # static, breathing or ripple. The numpad color needs static.
+light_brightness = 4    # 1 to 4, with a light theme.
+dark_brightness = 2     # 1 to 4, with a dark theme.
+
+[notify]                # krom-rgb notify done | waiting
+done = "green"          # "none" disables the event.
+waiting = "amber"
+blinks = 3
+on_time = 0.18          # Seconds.
+off_time = 0.14
+brightness = 3
+
+[voxtype]               # krom-rgb watch-voxtype
+recording_color = "red"
+recording_effect = "breathing"   # static, breathing or ripple.
+recording_speed = 4              # 1 to 6.
+warning_color = "orange"         # Shown when the recording is about to reach its limit, at full brightness.
+warning_effect = "breathing"     # static or breathing.
+warning_speed = 6
+warning_seconds = 30             # 0 disables the warning.
+transcribing_color = "yellow"
+transcribing_effect = "static"   # static or breathing.
+light_brightness = 4
+dark_brightness = 3
