@@ -28,7 +28,7 @@ krom-rgb status
 
 Keep the cloned folder: the command is a link to it.
 
-The udev rule lets the logged-in user open every HID interface of this keyboard without root. Keep in mind that this includes the one that reports key presses.
+The udev rule lets the logged-in user open the keyboard's lighting interface without root. The standard keyboard interface stays root-only, but the lighting one also carries media keys and, with N-key rollover on, may report key presses. Any program you run could read those.
 
 The extras are off unless you ask for them:
 

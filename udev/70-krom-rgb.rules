@@ -1,3 +1,6 @@
 # Let the logged-in user access the RGB HID channel of the Krom Khaido (0c45:6523).
+# Only USB interface 01, which carries the lighting. Interface 00 is the standard keyboard and stays root-only.
+# Two steps, because udev needs every ATTRS of a rule to match on the same parent device.
 # The 70- prefix is required: uaccess is evaluated in /usr/lib/udev/rules.d/73-seat-late.rules.
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="6523", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="6523", ENV{KROM_KHAIDO}="1"
+SUBSYSTEM=="hidraw", ENV{KROM_KHAIDO}=="1", ATTRS{bInterfaceNumber}=="01", MODE="0660", TAG+="uaccess"
