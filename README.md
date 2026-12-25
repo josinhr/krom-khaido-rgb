@@ -28,7 +28,13 @@ krom-rgb status
 
 Keep the cloned folder: the command is a link to it.
 
-The udev rule lets the logged-in user open the keyboard's lighting interface without root. The standard keyboard interface stays root-only, but the lighting one also carries media keys and, with N-key rollover on, may report key presses. Any program you run could read those.
+The udev rule lets the logged-in user open the keyboard's lighting interface without root. The standard keyboard interface stays root-only, but the lighting one also carries media keys and, with N-key rollover on, may report key presses. Any program you run could read those, and could also write to that interface. To remove the rule, run this and plug the keyboard in again:
+
+```bash
+sudo rm /etc/udev/rules.d/70-krom-rgb.rules && sudo udevadm control --reload-rules
+```
+
+After an update, `./install.sh` tells you if the rule you have installed is not the one in this version. If you replace it, plug the keyboard in again: until then, it keeps the access it had.
 
 The extras are off unless you ask for them:
 

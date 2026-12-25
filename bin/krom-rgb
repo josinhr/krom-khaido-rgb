@@ -112,9 +112,9 @@ _INOTIFY_DIR_MASK = (
     IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
 )
 
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "krom-rgb"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "krom-rgb"
 STATE_FILE = STATE_DIR / "state.json"
-LOCK_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "krom-rgb.lock"
+LOCK_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR) / "krom-rgb.lock"
 
 THEME_COLORS_PATHS = (
     Path.home() / ".local/state/omarchy/current/theme/colors.toml",
@@ -273,7 +273,8 @@ def parse_theme_toml(text: str, theme_dir: Path | None = None) -> dict[str, str]
     """Parse a colors.toml, filling semantic names from color0..color15 and guessing light/dark mode."""
     result: dict[str, str] = {}
     for line in text.splitlines():
-        m = re.match(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"\s*(?:#.*)?$', line)
+        # No control characters: these values are printed, and a theme can come from anyone.
+        m = re.match(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*"([^"\x00-\x1f\x7f-\x9f]+)"\s*(?:#.*)?$', line)
         if m:
             result[m.group(1)] = m.group(2)
 

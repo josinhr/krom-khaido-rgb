@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -229,6 +232,22 @@ class TestKromRGB(unittest.TestCase):
         self.assertEqual(st["hex"], "#325cc0")
         self.assertEqual(st["numpad_hex"], "#cb9000")
 
+    def test_theme_values_cannot_send_control_codes_to_the_terminal(self):
+        for code in ("\x1b]52;c;eA==\x07", "\x07", "\x7f", "\x9b31m"):
+            with self.subTest(code=code):
+                theme = KROM.parse_theme_toml(f'mode = "dark{code}"\naccent = "#7fbbb3"\n')
+                self.assertEqual(theme, {"accent": "#7fbbb3"})
+
+    def test_state_and_lock_stay_in_folders_of_the_user(self):
+        with tempfile.TemporaryDirectory() as home:
+            for value in (None, ""):
+                env = {k: v for k, v in os.environ.items() if k not in ("XDG_STATE_HOME", "XDG_RUNTIME_DIR")}
+                env |= {"HOME": home} | ({} if value is None else {"XDG_STATE_HOME": value, "XDG_RUNTIME_DIR": value})
+                with self.subTest(value=value), unittest.mock.patch.dict(os.environ, env, clear=True):
+                    mod = load_cli()
+                    self.assertEqual(mod.STATE_FILE, Path(home, ".local/state/krom-rgb/state.json"))
+                    self.assertEqual(mod.LOCK_FILE, Path(home, ".local/state/krom-rgb/krom-rgb.lock"))
+
     def test_flash_skip_if_voxtype_active(self):
         parser = KROM.build_parser()
         args = parser.parse_args(
@@ -310,6 +329,60 @@ class TestConfig(unittest.TestCase):
             KROM.cmd_notify(parser.parse_args(["notify", "done"]))
             args = flash.call_args.args[0]
             self.assertEqual((args.color, args.blinks, args.brightness), ("#010203", 5, 3))
+
+
+class TestInstall(unittest.TestCase):
+    """A copy of install.sh in a temporary home, with fake sudo and systemctl and another place for the udev rule."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.rule = self.home / "70-krom-rgb.rules"
+        self.repo = self.home / "repo"
+        shutil.copytree(CLI_PATH.parent.parent, self.repo, ignore=shutil.ignore_patterns(".git", "node_modules"))
+        self.script = self.repo / "install.sh"
+        text = self.script.read_text()
+        self.assertEqual(text.count("/etc/udev/rules.d/"), 1)
+        self.script.write_text(text.replace("/etc/udev/rules.d/", f"{self.home}/"))
+        fake = self.home / "fake"
+        fake.mkdir()
+        for name, does in {"sudo": 'exec "$@"', "udevadm": "exit 0", "systemctl": "exit 0"}.items():
+            (fake / name).write_text(f"#!/bin/sh\n{does}\n")
+            (fake / name).chmod(0o755)
+        self.env = {"HOME": tmp.name, "PATH": f"{fake}:/usr/bin:/bin"}
+
+    def install(self, *args):
+        run = subprocess.run(
+            ["bash", str(self.script), *args], env=self.env, umask=0o077, capture_output=True, text=True, check=True
+        )
+        return run.stdout + run.stderr
+
+    def test_says_when_the_udev_rule_is_not_this_one(self):
+        self.assertIn("Missing udev rule", self.install())
+        self.rule.write_text('SUBSYSTEM=="hidraw", MODE="0666"\n')
+        self.assertIn("is not the one in this version", self.install())
+        self.assertIn("plug the keyboard in again", self.install("--udev"))
+        self.assertEqual(self.rule.stat().st_mode & 0o777, 0o644)
+        self.assertIn("[OK] udev rule already in place", self.install())
+
+    def test_keeps_the_files_you_had(self):
+        command = self.home / ".local/bin/krom-rgb"
+        unit = self.home / ".config/systemd/user/krom-rgb-voxtype.service"
+        linked = self.home / "dotfiles.service"
+        for path in (command, unit):
+            path.parent.mkdir(parents=True)
+            path.write_text("mine\n")
+        self.install("--voxtype")
+        for path in (command, unit):
+            self.assertEqual(path.with_name(f"{path.name}.bak").read_text(), "mine\n")
+        self.assertEqual(command.resolve(), (self.repo / "bin" / "krom-rgb").resolve())
+        unit.unlink()
+        linked.write_text("mine\n")
+        unit.symlink_to(linked)
+        self.install("--voxtype")
+        self.assertEqual(linked.read_text(), "mine\n")
+        self.assertIn("ExecStart", unit.read_text())
 
 
 class FakeDevice:

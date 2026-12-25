@@ -29,18 +29,30 @@ for arg in "$@"; do
   esac
 done
 
+# Keeps a copy of a file of yours before replacing it.
+keep_copy() {
+  if [[ -f "$2" && ! -L "$2" ]] && ! cmp -s "$1" "$2"; then
+    mv --backup=numbered "$2" "$2.bak"
+    echo "[INFO] Your previous file is now $2.bak"
+  fi
+}
+
 mkdir -p "$HOME/.local/bin"
 chmod +x "$BIN_SRC" "$HOOK_SRC"
+keep_copy "$BIN_SRC" "$BIN_DST"
 ln -sfn "$BIN_SRC" "$BIN_DST"
 echo "[OK] Symlink installed: $BIN_DST -> $BIN_SRC"
 
 if [[ "$DO_UDEV" -eq 1 ]]; then
-  sudo cp "$UDEV_SRC" "$UDEV_DST"
+  sudo install -m 644 "$UDEV_SRC" "$UDEV_DST"
   sudo udevadm control --reload-rules
   sudo udevadm trigger --subsystem-match=hidraw
   echo "[OK] udev rule installed and reloaded: $UDEV_DST"
+  echo "[INFO] If you had an earlier rule, plug the keyboard in again: until then, it keeps the access it had."
 elif [[ ! -f "$UDEV_DST" ]]; then
   echo "[INFO] Missing udev rule ($UDEV_DST). Run: ./install.sh --udev"
+elif ! cmp -s "$UDEV_SRC" "$UDEV_DST"; then
+  echo "[WARN] The udev rule in $UDEV_DST is not the one in this version, and may give more access. Run: ./install.sh --udev" >&2
 else
   echo "[OK] udev rule already in place: $UDEV_DST"
 fi
@@ -56,7 +68,8 @@ fi
 
 if [[ "$DO_VOXTYPE" -eq 1 ]]; then
   mkdir -p "$SYSTEMD_DIR"
-  cp "$SYSTEMD_SRC" "$SYSTEMD_DST"
+  keep_copy "$SYSTEMD_SRC" "$SYSTEMD_DST"
+  cp --remove-destination "$SYSTEMD_SRC" "$SYSTEMD_DST"
   systemctl --user daemon-reload
   systemctl --user enable --now krom-rgb-voxtype.service
   echo "[OK] systemd user service installed and running: $SYSTEMD_DST"
