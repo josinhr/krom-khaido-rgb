@@ -77,12 +77,13 @@ fi
 
 if [[ "$DO_ORCA" -eq 1 ]]; then
   ORCA_PLUGIN_SRC="$REPO_DIR/orca-plugin"
-  if command -v orca >/dev/null 2>&1; then
-    orca plugin validate "$ORCA_PLUGIN_SRC" >/dev/null
-    orca plugin install "$ORCA_PLUGIN_SRC" || {
+  # orca-ide, not orca: on many Linux systems orca is the GNOME screen reader.
+  if command -v orca-ide >/dev/null 2>&1; then
+    orca-ide plugin validate "$ORCA_PLUGIN_SRC" >/dev/null
+    orca-ide plugin install "$ORCA_PLUGIN_SRC" || {
       echo "[INFO] To approve the plugin in Orca, run the command with --approve shown above." >&2
     }
   else
-    echo "[WARN] 'orca' command not found; skipping the Orca plugin." >&2
+    echo "[WARN] 'orca-ide' command not found; skipping the Orca plugin." >&2
   fi
 fi
