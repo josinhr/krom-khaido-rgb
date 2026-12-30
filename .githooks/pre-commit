@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Checks before each commit. Turn it on once in each copy of the repository, from its root:
+#   ln -s ../../.githooks/pre-commit .git/hooks/pre-commit
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+# Git sets these for its hooks, and with them the commands could work on another repository.
+for name in $(git rev-parse --local-env-vars); do unset "$name"; done
+trap 'test $? -eq 0 || echo "What to do: fix what failed above and commit again." >&2' EXIT
+python3 scripts/check.py

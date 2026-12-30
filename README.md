@@ -147,9 +147,11 @@ On the unit tested, `M1–M6` send `Ctrl + 1..6` in profile `P1`, and macro reco
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests      # no keyboard needed
-orca plugin test ./orca-plugin             # only for the Orca plugin
+python3 scripts/check.py                   # unit tests, repo rules, Ruff and ShellCheck (needs uv; no keyboard needed)
+python3 -m unittest discover -s tests      # only the Python tests, without uv
 ```
+
+The first run downloads Ruff and ShellCheck from PyPI, at fixed versions. If `orca-ide` is installed, `scripts/check.py` also runs `orca-ide plugin test ./orca-plugin`. It looks for `orca-ide`, not `orca`, because `orca` is the GNOME screen reader on many Linux systems.
 
 ## License
 

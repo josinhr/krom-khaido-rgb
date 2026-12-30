@@ -1,0 +1,27 @@
+# Probable bugs, not style. Rule reference: https://docs.astral.sh/ruff/rules/
+target-version = "py311"
+
+[lint]
+select = [
+    "F", "E7", "E9",      # clear bugs, and broken comparisons with None, True, or a type
+    "B", "RUF",           # Python pitfalls
+    "S",                  # security
+    "PLE", "PLW",         # more probable bugs
+    "PLR0124", "PLR0133", # comparing a value with itself, or two constants
+]
+ignore = [
+    # style preferences that only rewrite equivalent code
+    "E701", "E702", "E731", "E741", "B009", "B010", "PLW0603", "PLW2901",
+    "RUF005", "RUF007", "RUF010", "RUF015", "RUF017", "RUF019", "RUF021", "RUF022", "RUF023",
+    "RUF036", "RUF037", "RUF041", "RUF046", "RUF051", "RUF057", "RUF058",
+    "RUF001", "RUF002", "RUF003", # punctuation such as en-dash or middle dot in help text
+    "B007", "B904", "B905", "PLW0108", "RUF012", "RUF059",
+    # always fire when running a subprocess, reading a URL/XML, or hashing
+    "S603", "S607", "S310", "S314", "S311", "S324",
+    # intentional patterns in this codebase
+    "S110", "S112", # non-critical errors are skipped; bare `except:` still fails
+    "PLW1510",      # callers inspect return codes themselves
+    "S108",         # temporary paths in tests or fallbacks
+    "S101",         # assert in tests
+    "S105", "S106", "S107", # false positives on plain words like "token"
+]
